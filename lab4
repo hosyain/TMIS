@@ -1,0 +1,331 @@
+
+
+import random
+import math
+from typing import Dict, List, Tuple
+
+random.seed(42)
+
+
+class Frame:
+    def __init__(self, name: str, **slots):
+        self.name = name
+        self.slots = dict(slots)
+
+    def __getitem__(self, key):
+        return self.slots.get(key, None)
+
+    def __setitem__(self, key, value):
+        self.slots[key] = value
+
+    def __str__(self):
+        s = f"Фрейм: {self.name}\n"
+        for k, v in self.slots.items():
+            s += f"  {k}: {v}\n"
+        return s
+
+class Author(Frame): pass
+class Genre(Frame): pass
+class Book(Frame): pass
+class Reader(Frame): pass
+
+
+class SemanticNetwork:
+    def __init__(self):
+        # edges: dict from node -> list of (relation, target)
+        self.edges: Dict[str, List[Tuple[str, str]]] = {}
+
+    def add_node(self, node: str):
+        if node not in self.edges:
+            self.edges[node] = []
+
+    def add_relation(self, src: str, relation: str, tgt: str):
+        self.add_node(src)
+        self.add_node(tgt)
+        self.edges[src].append((relation, tgt))
+
+    def get_relations(self, node: str) -> List[Tuple[str, str]]:
+        return self.edges.get(node, [])
+
+    def find_targets(self, src: str, relation: str) -> List[str]:
+        return [t for r, t in self.get_relations(src) if r == relation]
+
+    def print_all(self):
+        print("=== СЕМАНТИЧНА МЕРЕЖА (текcт) ===")
+        for src, rels in self.edges.items():
+            for rel, tgt in rels:
+                print(f"{src} — {rel} → {tgt}")
+
+
+def sigmoid(x):
+    return 1.0 / (1.0 + math.exp(-x))
+
+def dsigmoid(y):
+    # derivative in terms of output y = sigmoid(x)
+    return y * (1.0 - y)
+
+class SimpleMLP:
+    def __init__(self, n_inputs: int, n_hidden: int, n_outputs: int, lr=0.5):
+        self.n_inputs = n_inputs
+        self.n_hidden = n_hidden
+        self.n_outputs = n_outputs
+        self.lr = lr
+
+        # weights: lists of lists
+        # initialize small random weights
+        self.wh = [[(random.random() - 0.5) for _ in range(n_inputs + 1)]  # +1 for bias
+                   for _ in range(n_hidden)]
+        self.wo = [[(random.random() - 0.5) for _ in range(n_hidden + 1)]
+                   for _ in range(n_outputs)]
+
+    def forward(self, inputs: List[float]) -> Tuple[List[float], List[float]]:
+        # append bias
+        inputs_b = inputs + [1.0]
+        # hidden activations
+        hidden_out = []
+        for i in range(self.n_hidden):
+            s = 0.0
+            for j in range(self.n_inputs + 1):
+                s += self.wh[i][j] * inputs_b[j]
+            hidden_out.append(sigmoid(s))
+        # output
+        hidden_b = hidden_out + [1.0]
+        outputs = []
+        for k in range(self.n_outputs):
+            s = 0.0
+            for j in range(self.n_hidden + 1):
+                s += self.wo[k][j] * hidden_b[j]
+            outputs.append(sigmoid(s))
+        return hidden_out, outputs
+
+    def train_one(self, inputs: List[float], targets: List[float]):
+        hidden_out, outputs = self.forward(inputs)
+        # compute output deltas
+        output_deltas = [ (targets[k] - outputs[k]) * dsigmoid(outputs[k]) for k in range(self.n_outputs) ]
+        # update wo
+        hidden_b = hidden_out + [1.0]
+        for k in range(self.n_outputs):
+            for j in range(self.n_hidden + 1):
+                grad = output_deltas[k] * hidden_b[j]
+                self.wo[k][j] += self.lr * grad
+
+        # backprop to hidden layer
+        hidden_deltas = [0.0] * self.n_hidden
+        for j in range(self.n_hidden):
+            s = 0.0
+            for k in range(self.n_outputs):
+                s += output_deltas[k] * self.wo[k][j]
+            hidden_deltas[j] = s * dsigmoid(hidden_out[j])
+
+        # update wh
+        inputs_b = inputs + [1.0]
+        for i in range(self.n_hidden):
+            for j in range(self.n_inputs + 1):
+                grad = hidden_deltas[i] * inputs_b[j]
+                self.wh[i][j] += self.lr * grad
+
+    def predict(self, inputs: List[float]) -> List[float]:
+        _, outputs = self.forward(inputs)
+        return outputs
+
+    def train(self, dataset: List[Tuple[List[float], List[float]]], epochs=200):
+        for e in range(epochs):
+            random.shuffle(dataset)
+            for inputs, targets in dataset:
+                self.train_one(inputs, targets)
+
+
+def extract_features(reader: Reader, book: Book, semnet: SemanticNetwork) -> List[float]:
+    """
+    Побудувати вектор ознак для пари (reader, book).
+    Опис ознак:
+      0 - interest_match (читач цікавиться жанром книги)
+      1 - fav_author_match (улюблений автор == автор книги)
+      2 - book_new (було позначено new=True у фреймі книги)
+      3 - book_available (1 якщо доступна)
+      4 - author_from_same_country_as_library (чергова ознака для прикладу)
+    """
+    # interest_match: перевіримо, чи існує зв'язок reader -> Жанр: ... в семантичній мережі
+    interest_match = 0.0
+    reader_node = f"Читач: {reader.name}"
+    # targets the reader "цікавиться" relations
+    interested_genres = semnet.find_targets(reader_node, "цікавиться")
+    book_genre = book['genre'].name if isinstance(book['genre'], Genre) else book['genre']
+    if book_genre in [g.split(': ', 1)[1] if ': ' in g else g for g in interested_genres]:
+        interest_match = 1.0
+    else:
+        # also allow match by comparing raw strings
+        if reader['interests'] and str(reader['interests']).lower() == str(book_genre).lower():
+            interest_match = 1.0
+
+    # fav_author_match
+    fav_author_match = 1.0 if (reader['fav_author'] and reader['fav_author'].lower() == book['author'].name.lower()) else 0.0
+
+    # book_new
+    book_new = 1.0 if book['new'] else 0.0 if book['new'] is not None else 0.0
+
+    # book_available
+    book_available = 1.0 if book['available'] else 0.0
+
+    # additional feature: author country same as library country (example)
+    author_country = book['author'].slots.get('country', None)
+    library_country = semnet.find_targets("Бібліотека", "знаходиться в")
+    same_country = 1.0 if author_country and library_country and author_country in [c.split(': ',1)[1] if ': ' in c else c for c in library_country] else 0.0
+
+    features = [interest_match, fav_author_match, book_new, book_available, same_country]
+    return features
+
+
+def build_domain():
+    # authors
+    a1 = Author("Рей Бредбері", country="США", style="фантастика", works=27)
+    a2 = Author("Василь Стус", country="Україна", style="поезія", works=15)
+    a3 = Author("Стівен Гокінг", country="Велика Британія", style="наукова", works=14)
+
+    # genres
+    g_fant = Genre("фантастика", description="Наукова фантастика, дистопії", popularity="висока")
+    g_poetry = Genre("поезія", description="Ліричні твори", popularity="середня")
+    g_science = Genre("наукова", description="Популярна наука", popularity="середня")
+
+    # books
+    b1 = Book("451° за Фаренгейтом", author=a1, genre=g_fant, year=1953, available=True, new=False)
+    b2 = Book("Марсіанські хроніки", author=a1, genre=g_fant, year=1950, available=True, new=True)
+    b3 = Book("Поезія XX століття", author=a2, genre=g_poetry, year=1989, available=True, new=False)
+    b4 = Book("Коротка історія часу", author=a3, genre=g_science, year=1988, available=False, new=False)
+
+    # readers
+    r1 = Reader("Іван", age=20, interests="фантастика", fav_author="Рей Бредбері", activity="висока")
+    r2 = Reader("Олена", age=24, interests="поезія", fav_author="Василь Стус", activity="середня")
+    r3 = Reader("Сергій", age=30, interests="наукова", fav_author="Стівен Гокінг", activity="низька")
+
+    # semantic network
+    sn = SemanticNetwork()
+    # add relations similar to LR3
+    sn.add_relation(f"Автор: {a1.name}", "написав", f"Книга: {b1.name}")
+    sn.add_relation(f"Автор: {a1.name}", "написав", f"Книга: {b2.name}")
+    sn.add_relation(f"Книга: {b1.name}", "належить до", f"Жанр: {g_fant.name}")
+    sn.add_relation(f"Книга: {b2.name}", "належить до", f"Жанр: {g_fant.name}")
+
+    sn.add_relation(f"Автор: {a2.name}", "написав", f"Книга: {b3.name}")
+    sn.add_relation(f"Книга: {b3.name}", "належить до", f"Жанр: {g_poetry.name}")
+
+    sn.add_relation(f"Автор: {a3.name}", "написав", f"Книга: {b4.name}")
+    sn.add_relation(f"Книга: {b4.name}", "належить до", f"Жанр: {g_science.name}")
+
+    sn.add_relation(f"Читач: {r1.name}", "цікавиться", f"Жанр: {r1['interests']}")
+    sn.add_relation(f"Читач: {r2.name}", "цікавиться", f"Жанр: {r2['interests']}")
+    sn.add_relation(f"Читач: {r3.name}", "цікавиться", f"Жанр: {r3['interests']}")
+
+    sn.add_relation("Бібліотека", "знаходиться в", "Україна")
+    sn.add_relation(f"Автор: {a2.name}", "походить з", "Україна")
+
+    domain = {
+        "authors": [a1, a2, a3],
+        "genres": [g_fant, g_poetry, g_science],
+        "books": [b1, b2, b3, b4],
+        "readers": [r1, r2, r3],
+        "semnet": sn
+    }
+    return domain
+
+
+def make_synthetic_dataset(domain):
+    data = []
+    for r in domain['readers']:
+        for b in domain['books']:
+            features = extract_features(r, b, domain['semnet'])
+            # synthetic label rule:
+            # like if interest_match OR fav_author_match OR (book_new and available)
+            like = 1.0 if (features[0] == 1.0 or features[1] == 1.0 or (features[2] == 1.0 and features[3] == 1.0)) else 0.0
+            data.append( (features, [like]) )
+    return data
+
+
+def pipeline_recommend(domain: Dict):
+    # build and train simple MLP
+    dataset = make_synthetic_dataset(domain)
+    mlp = SimpleMLP(n_inputs=5, n_hidden=5, n_outputs=1, lr=0.6)
+    mlp.train(dataset, epochs=300)
+
+    # demo scenario: три кроки (вхід → обробка → висновок)
+    print("\n=== ІНТЕГРОВАНИЙ СЦЕНАРІЙ (приклад) ===")
+    # виберемо читача і підготуємо перелік кандидатів
+    reader = domain['readers'][0]  # Іван
+    candidates = domain['books']
+
+    print(f"\nВхід: читач = {reader.name}; інтереси = {reader['interests']}; улюблений автор = {reader['fav_author']}")
+    print("Кандидати для рекомендації: ", ", ".join([b.name for b in candidates]))
+
+    # Обробка: для кожної книги зберемо ознаки й отримаємо прогноз
+    recommendations = []
+    for b in candidates:
+        feats = extract_features(reader, b, domain['semnet'])
+        prob = mlp.predict(feats)[0]
+        explanation = []
+        # пояснювальна частина: що вплинуло
+        if feats[0] == 1.0:
+            explanation.append("збіг жанру (interests == genre)")
+        if feats[1] == 1.0:
+            explanation.append("улюблений автор")
+        if feats[2] == 1.0:
+            explanation.append("нова книга")
+        if feats[3] == 0.0:
+            explanation.append("недоступна зараз")
+        if feats[4] == 1.0:
+            explanation.append("той же авторська країна, що й бібліотека")
+        # застосуємо правило: рекомендувати, якщо prob>0.5 і доступна
+        recommend_flag = prob > 0.5 and feats[3] == 1.0
+        recommendations.append( (b, prob, recommend_flag, explanation) )
+
+    # Висновок: вивід результатів із поясненням
+    print("\n--- Результати обробки (ймовірність зацікавленості + рішення) ---")
+    for b, prob, flag, expl in recommendations:
+        print(f"Книга: {b.name:25}  P(like)={prob:.3f}  Recommend={'YES' if flag else 'NO'}")
+        if expl:
+            print("   Пояснення:", "; ".join(expl))
+    # фінальне повідомлення
+    final_recs = [b.name for b, p, f, e in recommendations if f]
+    if final_recs:
+        print("\n[ALERT] Рекомендовано читачеві:", ", ".join(final_recs))
+    else:
+        print("\n[ALERT] Нічого не рекомендовано (за умовами правил/моделі)")
+
+
+def demo_all(domain):
+    # train a single MLP on synthetic data
+    dataset = make_synthetic_dataset(domain)
+    mlp = SimpleMLP(n_inputs=5, n_hidden=5, n_outputs=1, lr=0.6)
+    mlp.train(dataset, epochs=300)
+
+    # for each reader, evaluate books
+    for reader in domain['readers']:
+        print("\n" + "="*60)
+        print(f"Сценарій для читача: {reader.name} (інтереси: {reader['interests']}, улюблений автор: {reader['fav_author']})")
+        for b in domain['books']:
+            feats = extract_features(reader, b, domain['semnet'])
+            prob = mlp.predict(feats)[0]
+            decision = "RECOMMEND" if prob > 0.5 and feats[3] == 1.0 else "DO NOT"
+            print(f"  {b.name:25} -> P={prob:.3f} (available={int(feats[3])}) -> {decision}")
+    print("\n(Кінець демонстрації для всіх читачів)")
+
+
+if __name__ == "__main__":
+    domain = build_domain()
+    print("\n=== ФРЕЙМОВІ СТРУКТУРИ (виведення) ===\n")
+    for a in domain['authors']:
+        print(a)
+    for g in domain['genres']:
+        print(g)
+    for b in domain['books']:
+        print(b)
+    for r in domain['readers']:
+        print(r)
+
+    print("\n=== СЕМАНТИЧНА МЕРЕЖА (виведення) ===\n")
+    domain['semnet'].print_all()
+
+    # Показовий інтегрований сценарій (pipeline)
+    pipeline_recommend(domain)
+
+    # Додаткова демонстрація: 3 сценарії (для усіх трьох читачів)
+    demo_all(domain)
